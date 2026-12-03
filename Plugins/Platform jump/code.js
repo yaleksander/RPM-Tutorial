@@ -6,118 +6,83 @@ const up = new THREE.Vector3(0, 1, 0);
 const down = new THREE.Vector3(0, -1, 0);
 const timeout = 10;
 
-function raycastFloors(mapPortion, position, direction, length)
+function getPortionMeshes(result, portion, ignoreMountains = false, ignoreAllButFloors = false)
 {
-	raycaster.set(position, direction);
-	raycaster.far = length;
+	if (!!portion)
+	{
+		if (!!portion.staticFloorsMesh)
+			result.push(portion.staticFloorsMesh);
+		if (!ignoreAllButFloors && !!portion.staticSpritesMesh)
+			result.push(portion.staticSpritesMesh);
+		if (!ignoreAllButFloors && !!portion.faceSpritesMesh)
+			result.push(portion.faceSpritesMesh);
+		if (!ignoreAllButFloors && !!portion.staticWallsList)
+			for (const wall of portion.staticWallsList)
+				result.push(wall);
+		if (!ignoreAllButFloors && !!portion.staticObjects3DList)
+			for (const wall of portion.staticObjects3DList)
+				result.push(wall);
+		if (!ignoreMountains && !!portion.staticMountainsList)
+			for (const [, mountain] of portion.staticMountainsList)
+				result.push(mountain.mesh);
+	}
+}
+
+function raycastFloors(position, direction, length, ignoreMountains = false, ignoreAllButFloors = false)
+{
+	const previousPortion = Scene.Map.current.getMapPortionByPosition(Core.Position.createFromVector3(position));
+	const futurePortion = Scene.Map.current.getMapPortionByPosition(Core.Position.createFromVector3(position.clone().add(direction)));
 	const arr = [];
-	if (!!mapPortion.staticFloorsMesh)
-		arr.push(mapPortion.staticFloorsMesh);
-	for (const [, mountain] of mapPortion.staticMountainsList)
-		arr.push(mountain.mesh);
+	getPortionMeshes(arr, previousPortion, ignoreMountains, ignoreAllButFloors);
+	getPortionMeshes(arr, futurePortion, ignoreMountains, ignoreAllButFloors);
 	if (arr.length == 0)
 		return null;
+	raycaster.set(position, direction);
+	raycaster.far = length;
 	const intersect = raycaster.intersectObjects(arr);
 	if (intersect.length > 0)
-		return position.setY(intersect[0].point.y);
+		return intersect[0].point.y;
 	return null;
 }
 
-function getFuturePosition(object, positionBefore, positionAfter)
+function getFutureYPos(obj, vy)
 {
-	const mp = Scene.Map.current.mapProperties;
-	positionAfter.setY(Math.min(Math.max(positionAfter.y, -mp.depth), mp.height));
-	object.updateBBPosition(positionAfter);
-	if (Manager.Collisions.checkObjectsRay(positionAfter, object))
-		return positionBefore;
-	const direction = Manager.Collisions._scratchDirection.subVectors(positionAfter, positionBefore);
-	const len = direction.length();
-	direction.normalize();
+	const vertex = new THREE.Vector3();
 	const px = 1.0 / Data.Systems.SQUARE_SIZE;
-	const raycastOrigin = positionBefore.clone().setY(positionBefore.y + px);
-	const jpositionBefore = Manager.Collisions._scratchJPositionBefore;
-	jpositionBefore.x = Math.floor(positionBefore.x);
-	jpositionBefore.y = Math.floor(positionBefore.y);
-	jpositionBefore.z = Math.floor(positionBefore.z);
-	const jpositionAfter = Manager.Collisions._scratchJPositionAfter;
-	jpositionAfter.x = Math.floor(positionAfter.x);
-	jpositionAfter.y = Math.floor(positionAfter.y);
-	jpositionAfter.z = Math.floor(positionAfter.z);
-	const positionAfterPlus = Manager.Collisions._scratchPositionAfterPlus;
-	const checkedSprites = new Set();
-	var [startI, endI, startJ, endJ, startK, endK] = object.getSquaresBB();
-	const bounds = object.currentBoundingBox?.geometry.boundingBox;
-	if (bounds)
+	const len = Math.abs(vy) + px;
+	const mp = Scene.Map.current.mapProperties;
+	var collision = raycastFloors(obj.position, down, len, false, !obj.meshBoundingBox);
+	if (vy < 0 && collision !==  null)
+		return collision;
+	for (var i = 0; i < obj.meshBoundingBox?.length; i++)
 	{
-		const tileX = Math.floor(positionAfter.x);
-		const tileZ = Math.floor(positionAfter.z);
-		startI = Math.max(startI, Math.floor(bounds.min.x) - tileX - 1);
-		endI = Math.min(endI, Math.floor(bounds.max.x) - tileX + 1);
-		startK = Math.max(startK, Math.floor(bounds.min.z) - tileZ - 1);
-		endK = Math.min(endK, Math.floor(bounds.max.z) - tileZ + 1);
-	}
-	var i, j, k, mapPortion, yMountain = null;
-	const chunkSize = Common.Constants.PORTION_SIZE;
-	const cp = Scene.Map.current.currentPortion;
-	const lp = Manager.Collisions._scratchCheckPortion;
-	const jp = Manager.Collisions._scratchCheckPosition;
-	for (i = startI; i <= endI; i++)
-	{
-		for (j = startJ; j <= endJ; j++)
+		const positionAttribute = obj.meshBoundingBox[i].geometry.getAttribute("position");
+		vertex.fromBufferAttribute(positionAttribute, 0);
+		vertex.set(vertex.x % mp.length, vertex.y, vertex.z % mp.width);
+		obj.meshBoundingBox[i].localToWorld(vertex);
+		var limit = vertex.y;
+		for (var j = 1; j < positionAttribute.count; j++)
 		{
-			for (k = startK; k <= endK; k++)
+			vertex.fromBufferAttribute(positionAttribute, j);
+			vertex.set(vertex.x % mp.length, vertex.y, vertex.z % mp.width);
+			obj.meshBoundingBox[i].localToWorld(vertex);
+			if ((vy < 0 && vertex.y < limit) || (vy > 0 && vertex.y > limit))
+				limit = vertex.y;
+		}
+		for (var j = 0; j < positionAttribute.count; j++)
+		{
+			vertex.fromBufferAttribute(positionAttribute, j);
+			obj.meshBoundingBox[i].localToWorld(vertex);
+			if (vertex.y == limit)
 			{
-				positionAfterPlus.set(positionAfter.x + i, positionAfter.y + j, positionAfter.z + k);
-				lp.x = Math.floor(positionAfterPlus.x / chunkSize) - cp.x;
-				lp.y = Math.floor(positionAfterPlus.y / chunkSize) - cp.y;
-				lp.z = Math.floor(positionAfterPlus.z / chunkSize) - cp.z;
-				mapPortion = Scene.Map.current.getMapPortion(lp.x, lp.y, lp.z);
-				if (mapPortion)
-				{
-					jp.x = jpositionAfter.x + i;
-					jp.y = jpositionAfter.y + j;
-					jp.z = jpositionAfter.z + k;
-					if (direction.y == 0)
-					{
-						const collisionCheck = Manager.Collisions.check(mapPortion, jpositionBefore, jp, positionAfter, object, direction, checkedSprites);
-						if (collisionCheck[0])
-							return positionBefore;
-						if (!object.jumpPlugin_jumpFlag && collisionCheck[1] !== null && (yMountain === null || yMountain < collisionCheck[1]))
-							yMountain = collisionCheck[1];
-					}
-					else
-					{
-						const spritesCheck = Manager.Collisions.checkSprites(mapPortion, jpositionAfter, object, checkedSprites);
-						if (spritesCheck[0] || spritesCheck[1] !== null)
-							return positionBefore;
-						/*
-						for (const [, mountain] of mapPortion.staticMountainsList)
-							for (const objectBB of object.meshBoundingBox)
-								if (Manager.Collisions.obbVSobb(mountain.geometry, objectBB.geometry))
-									return positionBefore;
-						*/
-						const checkFloor = raycastFloors(mapPortion, raycastOrigin, direction, len + 2 * px);
-						if (!!checkFloor)
-							return checkFloor;
-						if (Manager.Collisions.checkLands(mapPortion, jpositionAfter, object))
-							return positionBefore;
-						if (Manager.Collisions.checkObjects3D(mapPortion, jpositionAfter, positionAfter, object))
-							return positionBefore;
-					}
-				}
+				vertex.set(vertex.x % mp.length, vertex.y + px, vertex.z % mp.width);
+				collision = raycastFloors(vertex, vy < 0 ? down : up, len, true);
+				if (collision !== null)
+					return collision - (vy < 0 ? 0 : (limit - obj.position.y));
 			}
 		}
 	}
-	if (!!yMountain)
-		positionAfter.setY(yMountain);
-	mapPortion = Scene.Map.current.getMapPortionByPosition(jpositionAfter);
-	const checkUp = raycastFloors(mapPortion, positionAfter, up, px);
-	if (!!checkUp)
-		return checkUp;
-	const checkDown = raycastFloors(mapPortion, positionAfter, up, px);
-	if (!!checkDown)
-		return checkDown;
-	return positionAfter;
+	return obj.position.y + vy;
 }
 
 function adjustMapLoop(pos, fpos, axis, limit, mapLoopEnabled)
@@ -163,16 +128,15 @@ function moveVertical(obj, vy)
 		obj.jumpPlugin_jumpFlag = false;
 		obj.jumpPlugin_fallFlag = true;
 	}
-	const orig = obj.position.clone();
-	const fpos = obj.position.clone().setY(obj.position.y + vy);
-	obj.position = getFuturePosition(obj, orig, fpos);
-	if (obj.position.y != orig.y)
+	const prevY = obj.position.y;
+	obj.position.setY(getFutureYPos(obj, vy));
+	obj.updateBBPosition(obj.position);
+	if (obj.position.y != prevY)
 		setTimeout(moveVertical, timeout, obj, vy - gravity, vy);
 	else if (vy > 0)
 		setTimeout(moveVertical, timeout, obj, -gravity, 0);
 	else
 		obj.jumpPlugin_fallFlag = false;
-	obj.updateBBPosition(obj.position);
 }
 
 function isAirborne(obj)
