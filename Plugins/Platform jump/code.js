@@ -10,8 +10,6 @@ function getPortionMeshes(result, portion, ignoreMountains = false, ignoreAllBut
 {
 	if (!!portion)
 	{
-		if (!!portion.staticFloorsMesh)
-			result.push(portion.staticFloorsMesh);
 		if (!ignoreAllButFloors && !!portion.staticSpritesMesh)
 			result.push(portion.staticSpritesMesh);
 		if (!ignoreAllButFloors && !!portion.faceSpritesMesh)
@@ -25,6 +23,13 @@ function getPortionMeshes(result, portion, ignoreMountains = false, ignoreAllBut
 		if (!ignoreMountains && !!portion.staticMountainsList)
 			for (const [, mountain] of portion.staticMountainsList)
 				result.push(mountain.mesh);
+		if (!!portion.staticFloorsMesh)
+			result.push(portion.staticFloorsMesh);
+		if (!!portion.staticAutotilesList)
+			for (const list of portion.staticAutotilesList)
+				if (!!list)
+					for (const autotile of list)
+						result.push(autotile.mesh);
 	}
 }
 
@@ -45,78 +50,57 @@ function raycastFloors(position, direction, length, ignoreMountains = false, ign
 	return null;
 }
 
+function getMeshLowestVertices(mesh, reverse = false)
+{
+	const positionAttribute = mesh.geometry.getAttribute("position");
+	const vertex = new THREE.Vector3();
+	const mp = Scene.Map.current.mapProperties;
+	vertex.fromBufferAttribute(positionAttribute, 0);
+	vertex.set(vertex.x % mp.length, vertex.y, vertex.z % mp.width);
+	mesh.localToWorld(vertex);
+	var limit = vertex.y;
+	for (var j = 1; j < positionAttribute.count; j++)
+	{
+		vertex.fromBufferAttribute(positionAttribute, j);
+		mesh.localToWorld(vertex);
+		if ((!reverse && vertex.y < limit) || (reverse && vertex.y > limit))
+			limit = vertex.y;
+	}
+	const arr = [];
+	for (var j = 0; j < positionAttribute.count; j++)
+	{
+		vertex.fromBufferAttribute(positionAttribute, j);
+		mesh.localToWorld(vertex);
+		if (vertex.y == limit)
+			arr.push(vertex.set(vertex.x % mp.length, vertex.y, vertex.z % mp.width).clone());
+	}
+	return arr;
+}
+
 function getFutureYPos(obj, vy)
 {
-	const vertex = new THREE.Vector3();
 	const px = 1.0 / Data.Systems.SQUARE_SIZE;
 	const len = Math.abs(vy) + px;
-	const mp = Scene.Map.current.mapProperties;
 	var collision = raycastFloors(obj.position, down, len, false, !obj.meshBoundingBox);
 	if (vy < 0 && collision !==  null)
 		return collision;
 	for (var i = 0; i < obj.meshBoundingBox?.length; i++)
 	{
-		const positionAttribute = obj.meshBoundingBox[i].geometry.getAttribute("position");
-		vertex.fromBufferAttribute(positionAttribute, 0);
-		vertex.set(vertex.x % mp.length, vertex.y, vertex.z % mp.width);
-		obj.meshBoundingBox[i].localToWorld(vertex);
-		var limit = vertex.y;
-		for (var j = 1; j < positionAttribute.count; j++)
+		const bbVertices = getMeshLowestVertices(obj.meshBoundingBox[i], vy > 0);
+		for (const vertex of bbVertices)
 		{
-			vertex.fromBufferAttribute(positionAttribute, j);
-			vertex.set(vertex.x % mp.length, vertex.y, vertex.z % mp.width);
-			obj.meshBoundingBox[i].localToWorld(vertex);
-			if ((vy < 0 && vertex.y < limit) || (vy > 0 && vertex.y > limit))
-				limit = vertex.y;
+			vertex.setY(vertex.y + px);
+			collision = raycastFloors(vertex, vy < 0 ? down : up, len, true);
+			if (collision !== null)
+				return collision - (vy < 0 ? 0 : (bbVertices[0].y - obj.position.y));
 		}
-		for (var j = 0; j < positionAttribute.count; j++)
-		{
-			vertex.fromBufferAttribute(positionAttribute, j);
-			obj.meshBoundingBox[i].localToWorld(vertex);
-			if (vertex.y == limit)
-			{
-				vertex.set(vertex.x % mp.length, vertex.y + px, vertex.z % mp.width);
-				collision = raycastFloors(vertex, vy < 0 ? down : up, len, true);
-				if (collision !== null)
-					return collision - (vy < 0 ? 0 : (limit - obj.position.y));
-			}
-		}
+		for (const [, objects] of Scene.Map.current.objectsSpatialHash)
+			for (const object of objects)
+				for (const mesh of object.meshBoundingBox)
+					if (Manager.Collisions.obbVSobb(obj.meshBoundingBox[i].geometry, mesh.geometry))
+						return vy < 0 ? (getMeshLowestVertices(mesh, true)[0].y) : (obj.position.y + bbVertices[0].y - getMeshLowestVertices(mesh)[0].y);
 	}
 	return obj.position.y + vy;
-}
-
-function adjustMapLoop(pos, fpos, axis, limit, mapLoopEnabled)
-{
-	if ((!mapLoopEnabled) && (pos[axis] < 0 || pos[axis] >= limit))
-		return true;
-	if (fpos[axis] < 0)
-	{
-		fpos[axis] += limit;
-		pos[axis] += limit;
-	}
-	else if (fpos[axis] >= limit)
-	{
-		fpos[axis] -= limit;
-		pos[axis] -= limit;
-	}
-	return false;
-}
-
-function moveHorizontal(obj, v0, time)
-{
-	obj.updateTerrain();
-	const fpos = obj.position.clone().add(v0);
-	const orig = obj.position.clone();
-	const m = Scene.Map.current;
-	const mp = m.mapProperties;
-
-	const blockX = adjustMapLoop(obj.position, fpos, 'x', mp.length, m.mapLoopPlugin_loopX);
-	const blockZ = adjustMapLoop(obj.position, fpos, 'z', mp.width, m.mapLoopPlugin_loopZ);
-
-	obj.position = getFuturePosition(obj, orig, fpos);
-	if (!blockX && !blockZ && Core.Game.current.playTime.time < time)
-		setTimeout(moveHorizontal, timeout, obj, v0, time);
-	obj.updateBBPosition(obj.position);
 }
 
 function moveVertical(obj, vy)
@@ -136,7 +120,10 @@ function moveVertical(obj, vy)
 	else if (vy > 0)
 		setTimeout(moveVertical, timeout, obj, -gravity, 0);
 	else
+	{
 		obj.jumpPlugin_fallFlag = false;
+		console.log("landed");
+	}
 }
 
 function isAirborne(obj)
@@ -166,7 +153,7 @@ Manager.Plugins.registerCommand(pluginName, "Fall", (id) =>
 		}
 	}, Core.ReactionInterpreter.currentObject);
 });
-
+/*
 Manager.Plugins.registerCommand(pluginName, "Move", (id, x, z, spd, camera) =>
 {
 	Core.MapObject.search(id, (result) =>
