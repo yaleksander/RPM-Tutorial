@@ -1,10 +1,11 @@
 const pluginName = "Platform jump";
 
-const gravity = Manager.Plugins.getParameter(pluginName, "Gravity") / 1000;
 const raycaster = new THREE.Raycaster();
 const up = new THREE.Vector3(0, 1, 0);
 const down = new THREE.Vector3(0, -1, 0);
 const timeout = 10;
+
+var jumpPlugin_gravity = 0.005;
 
 function getPortionMeshes(result, portion, ignoreMountains = false, ignoreAllButFloors = false)
 {
@@ -81,24 +82,31 @@ function getFutureYPos(obj, vy)
 {
 	const px = 1.0 / Data.Systems.SQUARE_SIZE;
 	const len = Math.abs(vy) + px;
-	var collision = raycastFloors(obj.position, down, len, false, !obj.meshBoundingBox);
-	if (vy < 0 && collision !==  null)
-		return collision;
+	const fpos = obj.position.clone().setY(obj.position.y + vy);
+	if (vy < 0)
+	{
+		const collision = raycastFloors(obj.position.clone().setY(obj.position.y + px), down, len, false, !obj.meshBoundingBox);
+		if (collision !==  null)
+			return collision;
+	}
 	for (var i = 0; i < obj.meshBoundingBox?.length; i++)
 	{
+		obj.updateBBPosition(obj.position);
 		const bbVertices = getMeshLowestVertices(obj.meshBoundingBox[i], vy > 0);
 		for (const vertex of bbVertices)
 		{
 			vertex.setY(vertex.y + px);
-			collision = raycastFloors(vertex, vy < 0 ? down : up, len, true);
+			const collision = raycastFloors(vertex, vy < 0 ? down : up, len, true);
 			if (collision !== null)
 				return collision - (vy < 0 ? 0 : (bbVertices[0].y - obj.position.y));
 		}
+		obj.updateBBPosition(fpos);
 		for (const [, objects] of Scene.Map.current.objectsSpatialHash)
 			for (const object of objects)
-				for (const mesh of object.meshBoundingBox)
-					if (Manager.Collisions.obbVSobb(obj.meshBoundingBox[i].geometry, mesh.geometry))
-						return vy < 0 ? (getMeshLowestVertices(mesh, true)[0].y) : (obj.position.y + bbVertices[0].y - getMeshLowestVertices(mesh)[0].y);
+				if (object != obj)
+					for (const mesh of object.meshBoundingBox)
+						if (Manager.Collisions.obbVSobb(obj.meshBoundingBox[i].geometry, mesh.geometry))
+							return (vy <= 0) ? getMeshLowestVertices(mesh, true)[0].y : (obj.position.y - bbVertices[0].y + getMeshLowestVertices(mesh)[0].y);
 	}
 	return obj.position.y + vy;
 }
@@ -107,18 +115,24 @@ function moveVertical(obj, vy)
 {
 	if (obj.jumpPlugin_fixedVelocityEnabled && !obj.jumpPlugin_jumpFlag)
 		vy = obj.jumpPlugin_fixedVelocity;
+	if (obj.jumpPlugin_overrideJump)
+	{
+		vy = obj.jumpPlugin_overrideJump;
+		obj.jumpPlugin_overrideJump = 0;
+	}
 	if (vy <= 0)
 	{
 		obj.jumpPlugin_jumpFlag = false;
 		obj.jumpPlugin_fallFlag = true;
 	}
 	const prevY = obj.position.y;
+	const g = obj.jumpPlugin_selfGravityEnabled ? obj.jumpPlugin_selfGravity : jumpPlugin_gravity;
 	obj.position.setY(getFutureYPos(obj, vy));
 	obj.updateBBPosition(obj.position);
 	if (obj.position.y != prevY)
-		setTimeout(moveVertical, timeout, obj, vy - gravity, vy);
-	else if (vy > 0)
-		setTimeout(moveVertical, timeout, obj, -gravity, 0);
+		setTimeout(moveVertical, timeout, obj, vy - g, vy);
+	else if ((g < 0) ? (vy < 0) : (vy > 0))
+		setTimeout(moveVertical, timeout, obj, -g, 0);
 	else
 	{
 		obj.jumpPlugin_fallFlag = false;
@@ -128,17 +142,23 @@ function moveVertical(obj, vy)
 
 function isAirborne(obj)
 {
-	return obj.jumpPlugin_fallFlag || obj.jumpPlugin_jumpFlag || !!getFuturePosition(obj, down, obj.position.clone().add(down))[0];
+	return obj.jumpPlugin_fallFlag || obj.jumpPlugin_jumpFlag;// || getFuturePosition(obj, -1) != obj.position.y;
 }
 
 Manager.Plugins.registerCommand(pluginName, "Jump", (id, peak) =>
 {
 	Core.MapObject.search(id, (result) =>
 	{
-		result.object.jumpPlugin_jumpFlag = true;
-		result.object.jumpPlugin_fallFlag = false;
-		// consider v² = v0² + 2aΔs. we want to find v0. a = -gravity, Δs = peak, v = 0. then: v0 = √(2 * peak * gravity)
-		setTimeout(moveVertical, 1, result.object, Math.sqrt(2 * peak * gravity));
+		const gravity = result.object.jumpPlugin_selfGravityEnabled ? result.object.jumpPlugin_selfGravity : jumpPlugin_gravity;
+		if (!isAirborne(result.object))
+		{
+			result.object.jumpPlugin_jumpFlag = true;
+			result.object.jumpPlugin_fallFlag = false;
+			// consider v² = v0² + 2aΔs. we want to find v0. a = -gravity, Δs = peak, v = 0. then: v0 = √(2 * peak * gravity)
+			setTimeout(moveVertical, 1, result.object, Math.sqrt(2 * peak * gravity));
+		}
+		else
+			result.object.jumpPlugin_overrideJump = Math.sqrt(2 * peak * gravity);
 	}, Core.ReactionInterpreter.currentObject);
 });
 
@@ -153,31 +173,34 @@ Manager.Plugins.registerCommand(pluginName, "Fall", (id) =>
 		}
 	}, Core.ReactionInterpreter.currentObject);
 });
-/*
-Manager.Plugins.registerCommand(pluginName, "Move", (id, x, z, spd, camera) =>
+
+Manager.Plugins.registerCommand(pluginName, "Enable air movement", (id, enable) =>
 {
 	Core.MapObject.search(id, (result) =>
 	{
-		const v = new THREE.Vector3(x, 0, z).normalize().applyAxisAngle(down, (camera ? Scene.Map.current.camera.horizontalAngle * Math.PI / 180 : -Math.PI / 2) + Math.PI / 2);
-		v.multiplyScalar(spd * result.object.speed.getValue() * Core.MapObject.SPEED_NORMAL * Manager.Stack.averageElapsedTime);
-		setTimeout(moveHorizontal, 1, result.object, new THREE.Vector3(v.x, 0, 0), 0);
-		setTimeout(moveHorizontal, 1, result.object, new THREE.Vector3(0, 0, v.z), 0);
+		result.object.ignoreFloor = enable;
 	}, Core.ReactionInterpreter.currentObject);
 });
-/*
-Manager.Plugins.registerCommand(pluginName, "Check ground", (id, prop) =>
-{
-	Core.MapObject.search(id, (result) =>
-	{
-		Core.ReactionInterpreter.currentObject.properties[prop] = !isAirborne(result.object);
-	}, Core.ReactionInterpreter.currentObject);
-});
-*/
+
 Manager.Plugins.registerCommand(pluginName, "Set fixed velocity", (id, enable, value) =>
 {
 	Core.MapObject.search(id, (result) =>
 	{
 		result.object.jumpPlugin_fixedVelocity = value;
 		result.object.jumpPlugin_fixedVelocityEnabled = enable;
+	}, Core.ReactionInterpreter.currentObject);	
+});
+
+Manager.Plugins.registerCommand(pluginName, "Set gravity", (value) =>
+{
+	jumpPlugin_gravity = value / 1000;
+});
+
+Manager.Plugins.registerCommand(pluginName, "Set individual gravity", (id, enable, value) =>
+{
+	Core.MapObject.search(id, (result) =>
+	{
+		result.object.jumpPlugin_selfGravity = value / 1000;
+		result.object.jumpPlugin_selfGravityEnabled = enable;
 	}, Core.ReactionInterpreter.currentObject);	
 });
