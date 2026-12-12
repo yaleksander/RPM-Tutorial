@@ -4,29 +4,28 @@ const raycaster = new THREE.Raycaster();
 const up = new THREE.Vector3(0, 1, 0);
 const down = new THREE.Vector3(0, -1, 0);
 const timeout = 10;
+const tolerance = 0.011;
 
 var jumpPlugin_gravity = 0.005;
 
-function getPortionMeshes(result, portion, ignoreMountains = false, ignoreAllButFloors = false)
+function getPortionMeshes(result, portion, ignoreFloors = false, ignoreMountains = false, ignoreRest = false)
 {
 	if (!!portion)
 	{
-		if (!ignoreAllButFloors && !!portion.staticSpritesMesh)
+		if (!ignoreRest && !!portion.staticSpritesMesh)
 			result.push(portion.staticSpritesMesh);
-		if (!ignoreAllButFloors && !!portion.faceSpritesMesh)
+		if (!ignoreRest && !!portion.faceSpritesMesh)
 			result.push(portion.faceSpritesMesh);
-		if (!ignoreAllButFloors && !!portion.staticWallsList)
+		if (!ignoreRest && !!portion.staticWallsList)
 			for (const wall of portion.staticWallsList)
 				result.push(wall);
-		if (!ignoreAllButFloors && !!portion.staticObjects3DList)
+		if (!ignoreRest && !!portion.staticObjects3DList)
 			for (const wall of portion.staticObjects3DList)
 				result.push(wall);
 		if (!ignoreMountains && !!portion.staticMountainsList)
 			for (const [, mountain] of portion.staticMountainsList)
 				result.push(mountain.mesh);
-		if (!!portion.staticFloorsMesh)
-			result.push(portion.staticFloorsMesh);
-		if (!!portion.staticAutotilesList)
+		if (!ignoreFloors && !!portion.staticAutotilesList)
 			for (const list of portion.staticAutotilesList)
 				if (!!list)
 					for (const autotile of list)
@@ -34,13 +33,16 @@ function getPortionMeshes(result, portion, ignoreMountains = false, ignoreAllBut
 	}
 }
 
-function raycastFloors(position, direction, length, ignoreMountains = false, ignoreAllButFloors = false)
+function raycastFloors(position, direction, length, ignoreFloors = false, ignoreMountains = false, ignoreRest = false)
 {
-	const previousPortion = Scene.Map.current.getMapPortionByPosition(Core.Position.createFromVector3(position));
-	const futurePortion = Scene.Map.current.getMapPortionByPosition(Core.Position.createFromVector3(position.clone().add(direction)));
 	const arr = [];
-	getPortionMeshes(arr, previousPortion, ignoreMountains, ignoreAllButFloors);
-	getPortionMeshes(arr, futurePortion, ignoreMountains, ignoreAllButFloors);
+	if (!ignoreFloors)
+		for (const [, floor] of Scene.Map.current.floorsChunks.chunks)
+			arr.push(floor.mesh);
+	for (var i = -1; i <= 1; i++)
+		for (var j = -1; j <= 1; j++)
+			for (var k = -1; k <= 1; k++)
+				getPortionMeshes(arr, Scene.Map.current.getMapPortionByPosition(Core.Position.createFromVector3(position.clone().set(position.x + i, position.y + j, position.z + k))), ignoreFloors, ignoreMountains, ignoreRest);
 	if (arr.length == 0)
 		return null;
 	raycaster.set(position, direction);
@@ -78,35 +80,48 @@ function getMeshLowestVertices(mesh, reverse = false)
 	return arr;
 }
 
-function getFutureYPos(obj, vy)
+function getFutureYPos(obj, vy, ignoreBB = false)
 {
 	const px = 1.0 / Data.Systems.SQUARE_SIZE;
 	const len = Math.abs(vy) + px;
 	const fpos = obj.position.clone().setY(obj.position.y + vy);
 	if (vy < 0)
 	{
-		const collision = raycastFloors(obj.position.clone().setY(obj.position.y + px), down, len, false, !obj.meshBoundingBox);
-		if (collision !==  null)
-			return collision;
-	}
-	for (var i = 0; i < obj.meshBoundingBox?.length; i++)
-	{
-		obj.updateBBPosition(obj.position);
-		const bbVertices = getMeshLowestVertices(obj.meshBoundingBox[i], vy > 0);
-		for (const vertex of bbVertices)
+		const posUpOnePixel = obj.position.clone().setY(obj.position.y + px);
+		const collisionWithFloor = raycastFloors(posUpOnePixel, down, len, false, false, true);
+		if (collisionWithFloor !== null)
+			return collisionWithFloor;
+		if (!!obj.meshBoundingBox)
 		{
-			vertex.setY(vertex.y + px);
-			const collision = raycastFloors(vertex, vy < 0 ? down : up, len, true);
-			if (collision !== null)
-				return collision - (vy < 0 ? 0 : (bbVertices[0].y - obj.position.y));
+			const collisionWithOther = raycastFloors(posUpOnePixel, down, len, true, true, false);
+			if (collisionWithOther !== null)
+				return collisionWithOther + tolerance;
 		}
-		obj.updateBBPosition(fpos);
-		for (const [, objects] of Scene.Map.current.objectsSpatialHash)
-			for (const object of objects)
-				if (object != obj)
-					for (const mesh of object.meshBoundingBox)
-						if (Manager.Collisions.obbVSobb(obj.meshBoundingBox[i].geometry, mesh.geometry))
-							return (vy <= 0) ? getMeshLowestVertices(mesh, true)[0].y : (obj.position.y - bbVertices[0].y + getMeshLowestVertices(mesh)[0].y);
+	}
+	if (!ignoreBB)
+	{
+		for (var i = 0; i < obj.meshBoundingBox?.length; i++)
+		{
+			obj.updateBBPosition(obj.position);
+			const bbVertices = getMeshLowestVertices(obj.meshBoundingBox[i], vy > 0);
+			for (const vertex of bbVertices)
+			{
+				vertex.setY(vertex.y + px);
+				const collisionWithFloor = raycastFloors(vertex, vy < 0 ? down : up, len, false, true, true);
+				if (collisionWithFloor !== null)
+					return collisionWithFloor - (vy < 0 ? 0 : (bbVertices[0].y - obj.position.y));
+				const collisionWithOther = raycastFloors(vertex, vy < 0 ? down : up, len, true, true, false);
+				if (collisionWithOther !== null)
+					return collisionWithOther - (vy < 0 ? 0 : (bbVertices[0].y - obj.position.y)) + tolerance;
+			}
+			obj.updateBBPosition(fpos);
+			for (const [, objects] of Scene.Map.current.objectsSpatialHash)
+				for (const object of objects)
+					if (object != obj)
+						for (const mesh of object.meshBoundingBox)
+							if (Manager.Collisions.obbVSobb(obj.meshBoundingBox[i].geometry, mesh.geometry))
+								return (vy <= 0) ? getMeshLowestVertices(mesh, true)[0].y : (obj.position.y - bbVertices[0].y + getMeshLowestVertices(mesh)[0].y);
+		}
 	}
 	return obj.position.y + vy;
 }
@@ -134,10 +149,7 @@ function moveVertical(obj, vy)
 	else if ((g < 0) ? (vy < 0) : (vy > 0))
 		setTimeout(moveVertical, timeout, obj, -g, 0);
 	else
-	{
 		obj.jumpPlugin_fallFlag = false;
-		console.log("landed");
-	}
 }
 
 function isAirborne(obj)
@@ -203,4 +215,43 @@ Manager.Plugins.registerCommand(pluginName, "Set individual gravity", (id, enabl
 		result.object.jumpPlugin_selfGravity = value / 1000;
 		result.object.jumpPlugin_selfGravityEnabled = enable;
 	}, Core.ReactionInterpreter.currentObject);	
+});
+
+Manager.Plugins.registerCommand(pluginName, "Move", (id, x, z, withCamera) =>
+{
+	if (x != 0 || z != 0)
+	{
+		Core.MapObject.search(id, (result) =>
+		{
+			if (!!result)
+			{
+				const angle = Math.atan2(-z, x) * 180 / Math.PI;
+				const dist = Math.min(1, result.object.speed.getValue() * Core.MapObject.SPEED_NORMAL * Manager.Stack.averageElapsedTime);
+				const moveX = dist * Math.cos(angle * Math.PI / 180);
+				const moveZ = dist * Math.sin(angle * Math.PI / 180);
+				const direction = withCamera ? Scene.Map.current.camera.horizontalAngle : -90;
+				const prevX = result.object.position.x;
+				const prevZ = result.object.position.z;
+				result.object.move(Common.ORIENTATION.SOUTH, moveX, 270 + direction, withCamera);
+				result.object.move(Common.ORIENTATION.SOUTH, moveZ, 180 + direction, withCamera);
+				if (prevX == result.object.position.x && prevZ == result.object.position.z)
+				{
+					const px = 1.0 / Data.Systems.SQUARE_SIZE;
+					result.object.position.setY(result.object.position.y + px);
+					result.object.move(Common.ORIENTATION.SOUTH, moveX, 270 + direction, withCamera);
+					result.object.move(Common.ORIENTATION.SOUTH, moveZ, 180 + direction, withCamera);
+					result.object.position.setY(getFutureYPos(result.object, -px, true));
+				}
+				if (!result.object.currentStateInstance.directionFix)
+				{
+					if (withCamera)
+						result.object.lookAt(Common.Mathf.mod(Math.round(180 - angle / 90) + Scene.Map.current.camera.getMapOrientation() - 3, 4));
+					else
+						result.object.lookAt(Common.Mathf.mod(Math.round(180 - angle / 90) - 1, 4));
+				}
+				if ((prevX != result.object.position.x || prevZ != result.object.position.z) && result.object == Scene.Map.current.hero && !isAirborne(result.object))
+					Scene.Map.current.mapProperties.checkRandomBattle();
+			}
+		}, Core.ReactionInterpreter.currentObject);
+	}
 });
